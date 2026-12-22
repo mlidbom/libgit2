@@ -72,6 +72,7 @@ static int lookup_head_remote_key(git_str *remote_key, git_repository *repo);
 static int lookup_default_remote(git_remote **remote, git_repository *repo);
 static int submodule_load_each(const git_config_entry *entry, void *payload);
 static int submodule_read_config(git_submodule *sm, git_config *cfg);
+static int submodule_read_ignore_override(git_submodule *sm, git_config *cfg);
 static int submodule_load_from_wd_lite(git_submodule *);
 static void submodule_get_index_status(unsigned int *, git_submodule *);
 static void submodule_get_wd_status(unsigned int *, git_submodule *, git_repository *, git_submodule_ignore_t);
@@ -627,6 +628,7 @@ done:
 /* If have_sm is true, sm is populated, otherwise map an repo are. */
 typedef struct {
 	git_config *mods;
+	git_config *cfg;
 	git_submodule_cache *cache;
 	git_repository *repo;
 } lfc_data;
@@ -638,7 +640,7 @@ int git_submodule__map(git_submodule_cache *cache, git_repository *repo)
 	git_tree *head = NULL;
 	git_str path = GIT_STR_INIT;
 	git_submodule *sm;
-	git_config *mods = NULL;
+	git_config *mods = NULL, *cfg = NULL;
 	bool has_workdir;
 
 	GIT_ASSERT_ARG(cache);
@@ -668,7 +670,11 @@ int git_submodule__map(git_submodule_cache *cache, git_repository *repo)
 			goto cleanup;
 		}
 
+		if ((error = git_repository_config_snapshot(&cfg, repo)) < 0)
+			goto cleanup;
+
 		data.mods = mods;
+		data.cfg = cfg;
 		if ((error = git_config_foreach(
 			    mods, submodule_load_each, &data)) < 0)
 			goto cleanup;
@@ -695,6 +701,7 @@ int git_submodule__map(git_submodule_cache *cache, git_repository *repo)
 
 cleanup:
 	git_config_free(mods);
+	git_config_free(cfg);
 	/* TODO: if we got an error, mark submodule config as invalid? */
 	git_index_free(idx);
 	git_tree_free(head);
@@ -1780,7 +1787,7 @@ static int submodule_config_error(const char *property, const char *value)
 
 int git_submodule_reload(git_submodule *sm, int force)
 {
-	git_config *mods = NULL;
+	git_config *mods = NULL, *cfg = NULL;
 	int valid, error = 0;
 
 	GIT_UNUSED(force);
@@ -1803,6 +1810,11 @@ int git_submodule_reload(git_submodule *sm, int force)
 	if (mods != NULL && (error = submodule_read_config(sm, mods)) < 0)
 		goto out;
 
+	if ((sm->flags & GIT_SUBMODULE_STATUS_IN_CONFIG) != 0 &&
+	    ((error = git_repository_config_snapshot(&cfg, sm->repo)) < 0 ||
+	     (error = submodule_read_ignore_override(sm, cfg)) < 0))
+		goto out;
+
 	/* refresh wd data */
 	sm->flags &=
 		~(GIT_SUBMODULE_STATUS_IN_WD |
@@ -1822,6 +1834,7 @@ int git_submodule_reload(git_submodule *sm, int force)
 
 out:
 	git_config_free(mods);
+	git_config_free(cfg);
 	return error;
 }
 
@@ -2153,6 +2166,32 @@ cleanup:
 	return error;
 }
 
+/*
+ * Like git, let `submodule.<name>.ignore` in the repository's configuration
+ * override the value in `.gitmodules`.  This is only for submodules that are
+ * listed in `.gitmodules`, since that is what gives them their name.
+ */
+static int submodule_read_ignore_override(git_submodule *sm, git_config *cfg)
+{
+	git_str key = GIT_STR_INIT;
+	const char *value;
+	int error;
+
+	if ((error = get_value(&value, cfg, &key, sm->name, "ignore")) == 0) {
+		if ((error = git_submodule_parse_ignore(&sm->ignore, value)) < 0)
+			goto cleanup;
+		sm->ignore_default = sm->ignore;
+	} else if (error != GIT_ENOTFOUND) {
+		goto cleanup;
+	}
+
+	error = 0;
+
+cleanup:
+	git_str_dispose(&key);
+	return error;
+}
+
 static int submodule_load_each(const git_config_entry *entry, void *payload)
 {
 	lfc_data *data = payload;
@@ -2196,7 +2235,8 @@ static int submodule_load_each(const git_config_entry *entry, void *payload)
 	if ((error = submodule_alloc(&sm, data->repo, name.ptr)) < 0)
 		goto done;
 
-	if ((error = submodule_read_config(sm, data->mods)) < 0) {
+	if ((error = submodule_read_config(sm, data->mods)) < 0 ||
+	    (error = submodule_read_ignore_override(sm, data->cfg)) < 0) {
 		git_submodule_free(sm);
 		goto done;
 	}

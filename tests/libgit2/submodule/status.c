@@ -4,6 +4,7 @@
 #include "submodule_helpers.h"
 #include "futils.h"
 #include "iterator.h"
+#include "submodule.h"
 
 static git_repository *g_repo = NULL;
 
@@ -237,6 +238,101 @@ void test_submodule_status__ignore_all(void)
 	add_submodule_to_index("sm_changed_head");
 	cl_git_pass(git_submodule_status(&status, g_repo,"sm_changed_head", ign));
 	cl_assert(GIT_SUBMODULE_STATUS_IS_UNMODIFIED(status));
+}
+
+/* the repository's config takes precedence over .gitmodules, like in git */
+
+static void assert_ignore_in_config(
+	const char *name, const char *value, bool changed)
+{
+	git_str key = GIT_STR_INIT;
+	git_submodule_ignore_t expected;
+	git_submodule *sm;
+	unsigned int status;
+
+	cl_git_pass(git_str_printf(&key, "submodule.%s.ignore", name));
+	cl_repo_set_string(g_repo, key.ptr, value);
+	git_str_dispose(&key);
+
+	cl_git_pass(git_submodule_parse_ignore(&expected, value));
+	cl_git_pass(git_submodule_lookup(&sm, g_repo, name));
+	cl_assert_equal_i(expected, git_submodule_ignore(sm));
+	git_submodule_free(sm);
+
+	status = get_submodule_status(g_repo, name);
+	cl_assert_equal_b(changed, !GIT_SUBMODULE_STATUS_IS_WD_UNMODIFIED(status));
+
+	cl_git_pass(git_status_file(&status, g_repo, name));
+	cl_assert_equal_b(changed, (status & GIT_STATUS_WT_MODIFIED) != 0);
+}
+
+void test_submodule_status__ignore_in_config(void)
+{
+	assert_ignore_in_config("sm_changed_file", "all", false);
+	assert_ignore_in_config("sm_changed_file", "dirty", false);
+	assert_ignore_in_config("sm_changed_file", "untracked", true);
+	assert_ignore_in_config("sm_changed_file", "none", true);
+
+	assert_ignore_in_config("sm_changed_untracked_file", "all", false);
+	assert_ignore_in_config("sm_changed_untracked_file", "dirty", false);
+	assert_ignore_in_config("sm_changed_untracked_file", "untracked", false);
+	assert_ignore_in_config("sm_changed_untracked_file", "none", true);
+
+	assert_ignore_in_config("sm_changed_head", "all", false);
+	assert_ignore_in_config("sm_changed_head", "dirty", true);
+}
+
+void test_submodule_status__ignore_in_config_overrides_gitmodules(void)
+{
+	cl_git_pass(git_submodule_set_ignore(
+		g_repo, "sm_changed_file", GIT_SUBMODULE_IGNORE_ALL));
+	assert_ignore_in_config("sm_changed_file", "none", true);
+
+	cl_git_pass(git_submodule_set_ignore(
+		g_repo, "sm_changed_file", GIT_SUBMODULE_IGNORE_NONE));
+	assert_ignore_in_config("sm_changed_file", "all", false);
+}
+
+static int confirm_ignore(git_submodule *sm, const char *name, void *payload)
+{
+	GIT_UNUSED(name);
+	GIT_UNUSED(payload);
+
+	cl_assert_equal_i(
+		strcmp(git_submodule_name(sm), "sm_changed_file") ?
+			GIT_SUBMODULE_IGNORE_NONE : GIT_SUBMODULE_IGNORE_ALL,
+		git_submodule_ignore(sm));
+	return 0;
+}
+
+void test_submodule_status__ignore_in_config_applies_to_foreach(void)
+{
+	cl_repo_set_string(g_repo, "submodule.sm_changed_file.ignore", "all");
+	cl_git_pass(git_submodule_foreach(g_repo, confirm_ignore, NULL));
+}
+
+void test_submodule_status__ignore_in_config_needs_gitmodules(void)
+{
+	unsigned int status;
+
+	cl_repo_set_string(g_repo, "submodule.sm_changed_file.ignore", "all");
+	cl_must_pass(p_unlink("submod2/.gitmodules"));
+
+	status = get_submodule_status(g_repo, "sm_changed_file");
+	cl_assert((status & GIT_SUBMODULE_STATUS_IN_CONFIG) == 0);
+	cl_assert((status & GIT_SUBMODULE_STATUS_WD_WD_MODIFIED) != 0);
+
+	cl_git_pass(git_status_file(&status, g_repo, "sm_changed_file"));
+	cl_assert((status & GIT_STATUS_WT_MODIFIED) != 0);
+}
+
+void test_submodule_status__invalid_ignore_in_config(void)
+{
+	unsigned int status;
+
+	cl_repo_set_string(g_repo, "submodule.sm_changed_file.ignore", "bogus");
+	cl_git_fail_with(GIT_EINVALID, git_submodule_status(&status, g_repo,
+		"sm_changed_file", GIT_SUBMODULE_IGNORE_UNSPECIFIED));
 }
 
 typedef struct {
