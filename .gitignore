@@ -7,3 +7,6 @@ CMakeSettings.json
 .vs
 .idea
 /.claude-shared
+
+# Backups that resolving a merge conflict leaves
+*.orig
